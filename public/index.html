@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="uz">
+<head>
+  <meta charset="UTF-8"><meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>AgroKimyo — Zamonaviy agronomiya laboratoriyasi</title>
+  <meta name="description" content="AgroKimyo laboratoriya natijalari va hujjatlarini ID raqam orqali tekshirish tizimi.">
+  <link rel="preconnect" href="https://fonts.googleapis.com"><link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Manrope:wght:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+  <link rel="stylesheet" href="style.css">
+</head>
+<body>
+  <header class="site-header">
+    <div class="header-inner">
+      <a class="brand" href="/" aria-label="AgroKimyo bosh sahifa">
+        <img src="/assets/agrokimyo.png" alt="AgroKimyo"><span>AgroKimyo</span>
+      </a>
+      <button class="menu-button" type="button" aria-label="Menyuni ochish"><span></span><span></span><span></span></button>
+      <nav class="main-nav" aria-label="Asosiy menyu">
+        <a class="active" href="#">Bosh sahifa</a><a href="#services">Laboratoriya</a><a href="#services">Xizmatlarimiz</a><a href="#scientific">Ilmiy markaz</a><a href="#news">Yangiliklar</a><a href="#contact">Bog‘lanish</a>
+      </nav>
+      <a class="order-button" href="#search">Natijani tekshirish</a>
+    </div>
+  </header>
+
+  <main>
+    <section class="hero">
+      <div class="hero-overlay"></div>
+      <div class="hero-content">
+        <div class="hero-kicker">Aniq tahlil • ishonchli natija</div>
+        <h1>Qishloq xo‘jaligi uchun zamonaviy laboratoriya yechimlari</h1>
+        <p>Tuproq, suv, o‘g‘it, urug‘, o‘simlik va oziq-ovqat mahsulotlari bo‘yicha professional tahlillar.</p>
+        <div class="hero-actions"><a class="primary-button" href="#search">Natijani tekshirish</a><a class="text-button" href="#services">Xizmatlar bilan tanishish →</a></div>
+      </div>
+    </section>
+
+    <section class="quick-services" id="services">
+      <article><span class="service-number">01</span><h2>Laboratoriya tahlillari</h2><p>Tuproq, suv, urug‘, oziq-ovqat va o‘simlik diagnostikasi.</p></article>
+      <article><span class="service-number">02</span><h2>Mobil xizmatlar</h2><p>Joyning o‘zida tahlil va o‘simliklarni professional parvarishlash.</p></article>
+      <article><span class="service-number">03</span><h2>AgroKimyo market</h2><p>O‘g‘itlar, pestitsidlar va biostimulyatorlarni tanlash bo‘yicha maslahat.</p></article>
+    </section>
+
+    <section class="search-section" id="search">
+      <div class="search-copy"><span>Elektron hujjat</span><h2>Natijani tekshirish</h2><p>Tahlil natijangizni ID raqami orqali tez va xavfsiz tekshiring.</p></div>
+      <form class="search-form" id="reportSearch">
+        <label for="reportId">Hujjat ID raqami</label>
+        <div class="search-control"><input id="reportId" name="reportId" placeholder="Masalan: SW26112026-4807-9979-9981" autocomplete="off" required><button type="submit">Tekshirish</button></div>
+        <p class="search-status" id="searchStatus" role="status"></p>
+      </form>
+    </section>
+
+    <section class="features" id="scientific"><div class="feature-image"><img src="/assets/1_c3MKWB1.jpg" alt="Laboratoriya ishlari"></div><div class="feature-copy"><span>AgroKimyo laboratoriyasi</span><h2>Aniqlik, tajriba va zamonaviy uskunalar</h2><p>Ilmiy asoslangan natijalar, shaffof protokol va mijoz uchun qulay elektron hujjat tizimi.</p><ul><li>Akkreditatsiyaga tayyor laboratoriya jarayonlari</li><li>QR kod bilan elektron natijaga havola</li><li>Telegram orqali hujjatlarni tezkor qo‘llab-quvvatlash</li></ul></div></section>
+  </main>
+
+  <footer id="contact"><div class="footer-inner"><div><img class="footer-logo" src="/assets/agrokimyo.png" alt="AgroKimyo"><p>Zamonaviy qishloq xo‘jaligi laboratoriyasi.</p></div><nav><strong>Sahifalar</strong><a href="#">Bosh sahifa</a><a href="#services">Laboratoriya</a><a href="#scientific">Ilmiy markaz</a></nav><div><strong>Aloqa</strong><a href="tel:+998785551050">+998 78 555-10-50</a><p>Toshkent viloyati</p></div></div><div class="copyright">2026 © AgroKimyo. Barcha huquqlar himoyalangan.</div></footer>
+  <script src="/main.js"></script>
+</body>
+</html>

@@ -1,0 +1,503 @@
+import 'dotenv/config';
+import express from 'express';
+import mongoose from 'mongoose';
+import multer from 'multer';
+import { PDFDocument, rgb, StandardFonts } from 'pdf-lib';
+import QRCode from 'qrcode';
+import TelegramBot from 'node-telegram-bot-api';
+import helmet from 'helmet';
+import cors from 'cors';
+import morgan from 'morgan';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+const __filename = fileURLToPath(import.meta.url);
+const __dirname = path.dirname(__filename);
+
+const app = express();
+const port = process.env.PORT || 5001;
+const api = `/api/${process.env.API_VERSION || 'v1'}`;
+
+app.use(helmet({ crossOriginResourcePolicy: false, contentSecurityPolicy: false }));
+app.use(cors({ origin: true, credentials: true }));
+app.use(express.json({ limit: '5mb' }));
+app.use(express.urlencoded({ extended: true }));
+app.use(morgan('dev'));
+app.use(express.static('public'));
+
+app.use('/api', async (_req, _res, next) => {
+  try {
+    await ensureDatabase();
+    next();
+  } catch (error) {
+    next(error);
+  }
+});
+
+const upload = multer({
+  storage: multer.memoryStorage(),
+  limits: { fileSize: 25 * 1024 * 1024 },
+  fileFilter: (_req, file, cb) => cb(null, file.mimetype === 'application/pdf'),
+});
+
+const userSchema = new mongoose.Schema({
+  chatId: { type: String, unique: true, required: true },
+  fullName: { type: String, required: true },
+  phone: { type: String, default: '' },
+  username: { type: String, default: '' },
+  registeredAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now },
+}, { versionKey: false });
+
+const reportSchema = new mongoose.Schema({
+  reportId: { type: String, unique: true, required: true, uppercase: true, trim: true },
+  customerName: { type: String, required: true, trim: true },
+  analysisType: { type: String, default: 'Tahlil natijasi', trim: true },
+  orderNumber: { type: String, default: '', trim: true },
+  protocolCode: { type: String, default: '', trim: true },
+  status: { type: String, enum: ['tayyor', 'jarayonda', 'bekor'], default: 'tayyor' },
+  resultDate: { type: Date, default: Date.now },
+  pdfFileId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  originalName: { type: String, default: '' },
+  telegramChatId: { type: String, default: '' },
+  createdAt: { type: Date, default: Date.now },
+  updatedAt: { type: Date, default: Date.now },
+}, { versionKey: false });
+
+const User = mongoose.model('User', userSchema);
+const Report = mongoose.model('Report', reportSchema);
+let bucket;
+
+function publicBaseUrl(req) {
+  return (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+}
+
+function normalizeReportId(value) {
+  return String(value || '').trim().replace(/\s+/g, '').toUpperCase();
+}
+
+async function embedReportQr(pdfBytes, reportUrl) {
+  const pdf = await PDFDocument.load(pdfBytes);
+  const qrDataUrl = await QRCode.toDataURL(reportUrl, {
+    width: 280,
+    margin: 1,
+    errorCorrectionLevel: 'M',
+  });
+  const qrImage = await pdf.embedPng(qrDataUrl);
+  const firstPage = pdf.getPage(0);
+  const size = firstPage.getSize();
+  const qrSize = Math.min(48, size.width * 0.09, size.height * 0.09);
+  const qrX = size.width - qrSize - 18;
+  const qrY = size.height - qrSize - 18;
+
+  firstPage.drawRectangle({
+    x: qrX - 5,
+    y: qrY - 5,
+    width: qrSize + 10,
+    height: qrSize + 10,
+    color: rgb(1, 1, 1),
+  });
+  firstPage.drawImage(qrImage, {
+    x: qrX,
+    y: qrY,
+    width: qrSize,
+    height: qrSize,
+  });
+  return pdf.save();
+}
+
+async function storePdf(buffer) {
+  if (!bucket) throw new Error('MongoDB GridFS faol emas');
+  return new Promise((resolve, reject) => {
+    const stream = bucket.openUploadStream(`report-${Date.now()}-${Math.random().toString(16).slice(2)}.pdf`, { contentType: 'application/pdf' });
+    stream.on('error', reject);
+    stream.on('finish', () => resolve(stream.id));
+    stream.end(buffer);
+  });
+}
+
+async function readPdf(fileId) {
+  if (!bucket || !fileId) throw new Error('PDF topilmadi');
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    bucket.openDownloadStream(new mongoose.Types.ObjectId(fileId.toString())).on('data', chunk => chunks.push(chunk)).on('error', reject).on('end', () => resolve(Buffer.concat(chunks)));
+  });
+}
+
+async function createDemoPdf(reportUrl) {
+  const pdf = await PDFDocument.create();
+  const page = pdf.addPage([595, 842]);
+  const bold = await pdf.embedFont(StandardFonts.HelveticaBold);
+  const regular = await pdf.embedFont(StandardFonts.Helvetica);
+  page.drawRectangle({ x: 0, y: 0, width: 595, height: 842, color: rgb(1, 1, 1) });
+  page.drawRectangle({ x: 0, y: 790, width: 595, height: 52, color: rgb(0.10, 0.30, 0.18) });
+  page.drawText('AGROKIMYO', { x: 40, y: 812, size: 20, font: bold, color: rgb(1, 1, 1) });
+  page.drawText('SINOV BAYONNOMASI', { x: 40, y: 730, size: 18, font: bold, color: rgb(0.10, 0.30, 0.18) });
+  page.drawText('Jorayey Abduqayum Abdulvohid o\u2018gli', { x: 40, y: 690, size: 14, font: bold, color: rgb(0.1, 0.1, 0.1) });
+  page.drawText('Buyurtma raqami: #31885', { x: 40, y: 660, size: 11, font: regular });
+  page.drawText('Protokol kodi: 1796974731724', { x: 40, y: 638, size: 11, font: regular });
+  page.drawText('Hujjat raqami: SW26112026-4807-9979-9981', { x: 40, y: 616, size: 11, font: bold });
+  page.drawText('Namuna turi: Tuproq namunasini tahlil qilish', { x: 40, y: 576, size: 12, font: regular });
+  const rows = [
+    ['Ko\u2018rsatkich', 'Natija', 'Birlik'],
+    ['pH', '7.12', '—'],
+    ['Azot', '42', 'mg/kg'],
+    ['Fosfor', '31', 'mg/kg'],
+    ['Kaliy', '189', 'mg/kg'],
+  ];
+  let y = 530;
+  rows.forEach((row, index) => {
+    page.drawRectangle({ x: 40, y: y - 8, width: 515, height: 34, color: index === 0 ? rgb(0.91, 0.95, 0.92) : rgb(1, 1, 1) });
+    row.forEach((text, column) => page.drawText(text, { x: 52 + column * 170, y: y + 3, size: 10, font: index === 0 ? bold : regular }));
+    y -= 34;
+  });
+  return pdf.save();
+}
+
+async function seedDemo(req) {
+  if (!bucket) return;
+  const reportId = 'SW26112026-4807-9979-9981';
+  const existing = await Report.findOne({ reportId });
+  if (existing) return;
+  const reportUrl = `${publicBaseUrl(req)}/report/${encodeURIComponent(reportId)}`;
+  const pdfBytes = await createDemoPdf(reportUrl);
+  const qrPdfBytes = await embedReportQr(pdfBytes, reportUrl);
+  const fileId = await storePdf(Buffer.from(qrPdfBytes));
+  await Report.create({
+    reportId,
+    customerName: 'Jorayey Abduqayum Abdulvohid o‘gli',
+    analysisType: 'Tuproq va o‘g‘itlar tahlili',
+    orderNumber: '#31885',
+    protocolCode: '1796974731724',
+    status: 'tayyor',
+    resultDate: new Date(),
+    pdfFileId: fileId,
+    originalName: 'SW26112026-4807-9979-9981.pdf',
+  });
+}
+
+app.get(`${api}/health`, (_req, res) => res.json({ ok: true, mongo: mongoose.connection.readyState === 1 }));
+
+app.get(`${api}/reports/:reportId`, async (req, res, next) => {
+  try {
+    const reportId = normalizeReportId(req.params.reportId);
+    const report = await Report.findOne({ reportId }).lean();
+    if (!report) return res.status(404).json({ message: 'Bu ID bo‘yicha hujjat topilmadi' });
+    res.json({
+      reportId: report.reportId,
+      customerName: report.customerName,
+      analysisType: report.analysisType,
+      orderNumber: report.orderNumber,
+      protocolCode: report.protocolCode,
+      status: report.status,
+      resultDate: report.resultDate,
+      pdfUrl: `${api}/reports/${encodeURIComponent(report.reportId)}/pdf`,
+    });
+  } catch (error) { next(error); }
+});
+
+app.get(`${api}/reports/:reportId/pdf`, async (req, res, next) => {
+  try {
+    const reportId = normalizeReportId(req.params.reportId);
+    const report = await Report.findOne({ reportId }).lean();
+    if (!report || !report.pdfFileId) return res.status(404).send('PDF topilmadi');
+    const pdf = await readPdf(report.pdfFileId);
+    res.set({ 'Content-Type': 'application/pdf', 'Content-Disposition': `inline; filename="${report.reportId}.pdf"`, 'Cache-Control': 'private, max-age=300' });
+    res.send(pdf);
+  } catch (error) { next(error); }
+});
+
+app.post(`${api}/admin/reports`, upload.single('pdf'), async (req, res, next) => {
+  try {
+    if (!req.headers['x-admin-key'] || req.headers['x-admin-key'] !== process.env.ADMIN_KEY) {
+      return res.status(401).json({ message: 'Admin kaliti noto‘g‘ri' });
+    }
+    const reportId = normalizeReportId(req.body.reportId);
+    const customerName = String(req.body.customerName || '').trim();
+    if (!reportId || !customerName || !req.file) return res.status(400).json({ message: 'Hujjat kodi, mijoz ismi va PDF fayl kerak' });
+    const reportUrl = `${publicBaseUrl(req)}/report/${encodeURIComponent(reportId)}`;
+    const qrPdf = await embedReportQr(req.file.buffer, reportUrl);
+    const fileId = await storePdf(Buffer.from(qrPdf));
+    const data = {
+      reportId,
+      customerName,
+      analysisType: req.body.analysisType || 'Tahlil natijasi',
+      orderNumber: req.body.orderNumber || '',
+      protocolCode: req.body.protocolCode || '',
+      status: req.body.status || 'tayyor',
+      resultDate: req.body.resultDate ? new Date(req.body.resultDate) : new Date(),
+      pdfFileId: fileId,
+      originalName: req.file.originalname,
+      telegramChatId: req.body.telegramChatId || '',
+      updatedAt: new Date(),
+    };
+    const report = await Report.findOneAndUpdate({ reportId }, data, { upsert: true, new: true, setDefaultsOnInsert: true });
+    res.json({ ok: true, report, qrUrl: reportUrl });
+  } catch (error) { next(error); }
+});
+
+app.get('/report/:reportId', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'report.html')));
+app.get('/admin', (_req, res) => res.sendFile(path.join(__dirname, 'public', 'admin.html')));
+
+app.use((error, _req, res, _next) => {
+  console.error(error);
+  res.status(500).json({ message: error.message || 'Server xatosi' });
+});
+
+let databasePromise;
+
+async function ensureDatabase() {
+  if (mongoose.connection.readyState === 1 && bucket) return;
+  if (!databasePromise) {
+    databasePromise = mongoose.connect(process.env.MONGO_URI, { dbName: 'mydata' }).then(() => {
+      bucket = new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName: 'reports' });
+      console.log('MongoDB: mydata bazasiga ulandi');
+    }).catch(error => {
+      databasePromise = undefined;
+      throw error;
+    });
+  }
+  await databasePromise;
+}
+
+async function start() {
+  try {
+    await ensureDatabase();
+  } catch (error) {
+    console.error('MongoDB ulanish xatosi:', error.message);
+  }
+
+  if (!process.env.VERCEL) {
+    app.listen(port, async () => {
+      console.log(`AgroKimyo serveri: http://localhost:${port}`);
+      if (mongoose.connection.readyState === 1) {
+        await seedDemo({ protocol: 'http', get: () => `localhost:${port}` });
+      }
+    });
+  }
+}
+
+const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: !process.env.VERCEL });
+
+app.post('/api/telegram-webhook', async (req, res) => {
+  if (process.env.TELEGRAM_WEBHOOK_SECRET) {
+    const suppliedSecret = req.headers['x-telegram-bot-api-secret-token'];
+    if (suppliedSecret !== process.env.TELEGRAM_WEBHOOK_SECRET) return res.sendStatus(403);
+  }
+  try {
+    await bot.processUpdate(req.body);
+    return res.sendStatus(200);
+  } catch (error) {
+    console.error('Telegram webhook xatosi:', error);
+    return res.sendStatus(500);
+  }
+});
+
+if (process.env.BOT_TOKEN) {
+  const conversations = new Map();
+
+  async function ensureMongo() {
+    if (mongoose.connection.readyState !== 1) {
+      await mongoose.connect(process.env.MONGO_URI, { dbName: 'mydata' });
+      if (!bucket) bucket = new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName: 'reports' });
+    }
+  }
+
+  bot.onText(/\/start/, async msg => {
+    const chatId = String(msg.chat.id);
+    await ensureMongo();
+    const user = await User.findOne({ chatId }).lean();
+    if (user) return sendRegisteredMenu(chatId);
+    conversations.set(chatId, { step: 'name' });
+    await bot.sendMessage(chatId, 'AgroKimyo tizimiga xush kelibsiz! Ro‘yxatdan o‘tish uchun to‘liq ism-familyangizni yuboring.');
+  });
+
+  bot.onText(/\/register/, async msg => {
+    const chatId = String(msg.chat.id);
+    await ensureMongo();
+    const user = await User.findOne({ chatId }).lean();
+    if (user) return sendRegisteredMenu(chatId);
+    conversations.set(chatId, { step: 'name' });
+    await bot.sendMessage(chatId, 'Ro‘yxatdan o‘tishni boshlaymiz. To‘liq ism-familyangizni yuboring.');
+  });
+
+  bot.onText(/\/help/, async msg => {
+    await bot.sendMessage(String(msg.chat.id), 'PDF yuklang, hujjat kodini yuboring yoki “Mening hujjatlarim” tugmasi orqali saqlangan PDF’larni oling.', {
+      reply_markup: { inline_keyboard: [[{ text: '📄 Yangi PDF yuklash', callback_data: 'upload_new' }], [{ text: '📚 Mening hujjatlarim', callback_data: 'my_reports' }]] },
+    });
+  });
+
+  bot.on('contact', async msg => {
+    const chatId = String(msg.chat.id);
+    const state = conversations.get(chatId);
+    if (!state || state.step !== 'phone') return;
+    await ensureMongo();
+    await User.findOneAndUpdate({ chatId }, {
+      chatId, fullName: state.fullName, phone: msg.contact.phone_number, username: msg.from.username || '', updatedAt: new Date(),
+    }, { upsert: true, new: true, setDefaultsOnInsert: true });
+    conversations.set(chatId, {});
+    await sendRegisteredMenu(chatId);
+  });
+
+  bot.on('message', async msg => {
+    const chatId = String(msg.chat.id);
+    if (!msg.text || msg.text.startsWith('/')) return;
+    const state = conversations.get(chatId);
+    if (!state) return;
+    if (state.step === 'name') {
+      state.fullName = msg.text.trim();
+      state.step = 'phone';
+      conversations.set(chatId, state);
+      await bot.sendMessage(chatId, 'Telefon raqamingizni kiriting, masalan: +998901234567.', {
+        reply_markup: { keyboard: [[{ text: '📱 Telefon raqamni yuborish', request_contact: true }]], resize_keyboard: true, one_time_keyboard: true },
+      });
+      return;
+    }
+    if (state.step === 'phone') {
+      await ensureMongo();
+      await User.findOneAndUpdate({ chatId }, {
+        chatId, fullName: state.fullName, phone: msg.text.trim(), username: msg.from.username || '', updatedAt: new Date(),
+      }, { upsert: true, new: true, setDefaultsOnInsert: true });
+      conversations.set(chatId, {});
+      await sendRegisteredMenu(chatId);
+      return;
+    }
+    if (state.step === 'reportId' && state.pdfBuffer) {
+      const reportId = normalizeReportId(msg.text);
+      if (!/^[-A-Z0-9]{6,50}$/.test(reportId)) {
+        await bot.sendMessage(chatId, 'Hujjat kodi noto‘g‘ri formatda. Masalan: SW26112026-4807-9979-9981');
+        return;
+      }
+      await ensureMongo();
+      const user = await User.findOne({ chatId });
+      if (!user) {
+        await bot.sendMessage(chatId, 'Avval /start buyrug‘i bilan ro‘yxatdan o‘ting.');
+        conversations.delete(chatId);
+        return;
+      }
+      await bot.sendMessage(chatId, 'PDF qayta ishlanmoqda…');
+      const baseUrl = (process.env.PUBLIC_BASE_URL || `http://localhost:${port}`).replace(/\/$/, '');
+      const reportUrl = `${baseUrl}/report/${encodeURIComponent(reportId)}`;
+      const qrPdf = await embedReportQr(state.pdfBuffer, reportUrl);
+      const fileId = await storePdf(Buffer.from(qrPdf));
+      await Report.findOneAndUpdate({ reportId }, {
+        reportId,
+        customerName: user.fullName,
+        analysisType: 'Tahlil natijasi',
+        status: 'tayyor',
+        resultDate: new Date(),
+        pdfFileId: fileId,
+        originalName: state.fileName || `${reportId}.pdf`,
+        telegramChatId: chatId,
+        updatedAt: new Date(),
+      }, { upsert: true, new: true, setDefaultsOnInsert: true });
+      await bot.sendDocument(chatId, Buffer.from(qrPdf), { caption: `Tayyor! Hujjat kodi: ${reportId}\nSahifa havolasi: ${reportUrl}` }, { filename: `${reportId}-QR.pdf`, contentType: 'application/pdf' });
+      conversations.delete(chatId);
+      await sendRegisteredMenu(chatId);
+    }
+  });
+
+  bot.on('document', async msg => {
+    const chatId = String(msg.chat.id);
+    await ensureMongo();
+    const user = await User.findOne({ chatId });
+    if (!user) {
+      await bot.sendMessage(chatId, 'Avval /start buyrug‘i bilan ro‘yxatdan o‘tib, ismingiz va telefon raqamingizni yuboring.');
+      return;
+    }
+    if (!msg.document.file_name || !msg.document.file_name.toLowerCase().endsWith('.pdf')) {
+      await bot.sendMessage(chatId, 'Faqat PDF fayl yuboring.');
+      return;
+    }
+    const fileLink = await bot.getFileLink(msg.document.file_id);
+    const pdfBuffer = await new Promise((resolve, reject) => {
+      https.get(fileLink, response => {
+        if (response.statusCode >= 400) return reject(new Error(`Telegram fayl xatosi: ${response.statusCode}`));
+        const chunks = [];
+        response.on('data', chunk => chunks.push(chunk));
+        response.on('end', () => resolve(Buffer.concat(chunks)));
+        response.on('error', reject);
+      }).on('error', reject);
+    });
+    conversations.set(chatId, { step: 'reportId', pdfBuffer, fileName: msg.document.file_name });
+    await bot.sendMessage(chatId, 'PDF qabul qilindi. Hujjat/kod raqamini yuboring, masalan:\nSW26112026-4807-9979-9981');
+  });
+
+  bot.on('polling_error', error => console.error('Telegram polling xatosi:', error.message));
+  console.log('Telegram bot ishga tushirildi');
+
+  function mainMenu(chatId) {
+    return bot.sendMessage(chatId, 'AgroKimyo hujjatlar menyusi:', {
+      reply_markup: {
+        inline_keyboard: [
+          [{ text: '📄 Yangi PDF yuklash', callback_data: 'upload_new' }],
+          [{ text: '📚 Mening hujjatlarim', callback_data: 'my_reports' }],
+        ],
+      },
+    });
+  }
+
+  async function sendRegisteredMenu(chatId) {
+    await bot.sendMessage(chatId, 'Siz ro‘yxatdan o‘tgan foydalanuvchisiz.', { reply_markup: { remove_keyboard: true } });
+    await mainMenu(chatId);
+  }
+
+  async function sendMyReports(chatId) {
+    await ensureMongo();
+    buttons.push([{ text: '🏠 Asosiy menyu', callback_data: 'main_menu' }]);
+    await bot.sendMessage(chatId, `Mening hujjatlarim: ${reports.length} ta`, { reply_markup: { inline_keyboard: buttons } });
+  }
+
+  bot.on('callback_query', async query => {
+    const chatId = String(query.message.chat.id);
+    await bot.answerCallbackQuery(query.id);
+
+    if (query.data === 'main_menu') {
+      await mainMenu(chatId);
+      return;
+    }
+
+    if (query.data === 'upload_new') {
+      await ensureMongo();
+      const user = await User.findOne({ chatId }).lean();
+      if (!user) {
+        await bot.sendMessage(chatId, 'Avval /start buyrug‘i bilan ro‘yxatdan o‘ting.');
+        return;
+      }
+      conversations.set(chatId, { step: 'waitingPdf' });
+      await bot.sendMessage(chatId, 'Yangi PDF hujjatni yuboring. Keyin bot hujjat kodini so‘raydi.', {
+        reply_markup: { inline_keyboard: [[{ text: '🏠 Asosiy menyu', callback_data: 'main_menu' }]] },
+      });
+      return;
+    }
+
+    if (query.data === 'my_reports') {
+      await sendMyReports(chatId);
+      return;
+    }
+
+    if (query.data.startsWith('report:')) {
+      const reportId = normalizeReportId(query.data.slice('report:'.length));
+      await ensureMongo();
+      const report = await Report.findOne({ reportId, telegramChatId: chatId }).lean();
+      if (!report) {
+        await bot.sendMessage(chatId, 'Bu hujjat sizga biriktirilmagan yoki topilmadi.');
+        return;
+      }
+      if (!report.pdfFileId) {
+        await bot.sendMessage(chatId, 'Bu hujjat uchun PDF fayl saqlanmagan.');
+        return;
+      }
+      const pdf = await readPdf(report.pdfFileId);
+      await bot.sendDocument(chatId, Buffer.from(pdf), {
+        filename: `${report.reportId}-QR.pdf`,
+        caption: `📄 ${report.reportId}\nMijoz: ${report.customerName}\nHolati: ${report.status}`,
+        contentType: 'application/pdf',
+      });
+    }
+  });
+}
+
+start();
+
+export default app;

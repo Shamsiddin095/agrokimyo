@@ -1,0 +1,24 @@
+<!doctype html><html lang="uz"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>AgroKimyo — Hujjat qo‘shish</title><link rel="stylesheet" href="/style.css"><style>.admin-wrap{max-width:760px;margin:50px auto;padding:0 24px}.admin-card{border:1px solid #e5e9e7;border-radius:18px;padding:34px;box-shadow:0 18px 50px rgba(16,24,40,.08)}.admin-card h1{margin-top:0}.form-grid{display:grid;grid-template-columns:1fr 1fr;gap:16px}.field{display:flex;flex-direction:column;gap:7px}.field.full{grid-column:1/-1}.field input,.field select{height:48px;border:1px solid #d6ddd9;border-radius:8px;padding:0 12px;font:inherit}.submit-admin{height:50px;border:0;border-radius:9px;background:#263eb6;color:#fff;font-weight:800;cursor:pointer}.admin-status{min-height:24px;color:#667085}.admin-link{word-break:break-all;color:#263eb6}@media(max-width:600px){.form-grid{grid-template-columns:1fr}.field.full{grid-column:auto}}</style></head><body><header class="site-header"><div class="header-inner"><a class="brand" href="/"><img src="/assets/agrokimyo.png" alt="AgroKimyo"><span>AgroKimyo</span></a></div></header><main class="admin-wrap"><section class="admin-card"><h1>PDF hisobot qo‘shish</h1><p>PDF fayl avtomatik tarzda hujjatning o‘ng yuqori burchagiga QR kod qo‘yadi.</p><form id="adminForm"><div class="form-grid"><div class="field full"><label>Admin kaliti</label><input type="password" name="adminKey" required></div><div class="field"><label>Hujjat kodi</label><input name="reportId" value="SW26112026-4807-9979-9981" required></div><div class="field"><label>Mijoz ismi</label><input name="customerName" required></div><div class="field"><label>Buyurtma raqami</label><input name="orderNumber"></div><div class="field"><label>Protokol kodi</label><input name="protocolCode"></div><div class="field"><label>Tahlil turi</label><input name="analysisType" value="Tahlil natijasi"></div><div class="field"><label>Holati</label><select name="status"><option value="tayyor">Tayyor</option><option value="jarayonda">Jarayonda</option><option value="bekor">Bekor</option></select></div><div class="field full"><label>PDF fayl</label><input type="file" name="pdf" accept="application/pdf" required></div><div class="field full"><button class="submit-admin" type="submit">QR qo‘yib yuklash</button></div></div></form><p id="adminStatus" class="admin-status"></p></section></main><script>
+document.querySelector('#adminForm').addEventListener('submit', async event => {
+  event.preventDefault();
+  const form = event.currentTarget;
+  const status = document.querySelector('#adminStatus');
+  const data = new FormData(form);
+  const key = data.get('adminKey');
+  data.delete('adminKey');
+  status.textContent = 'Yuklanmoqda…';
+
+  try {
+    const response = await fetch('/api/v1/admin/reports', {
+      method: 'POST',
+      headers: { 'x-admin-key': key },
+      body: data,
+    });
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.message || 'Xatolik yuz berdi');
+    status.innerHTML = `Muvaffaqiyatli saqlandi: <a class="admin-link" href="${result.qrUrl}" target="_blank">${result.qrUrl}</a>`;
+  } catch (error) {
+    status.textContent = error.message;
+  }
+});
+</script></body></html>
