@@ -25,6 +25,18 @@ app.use(cors({ origin: true, credentials: true }));
 app.use(express.json({ limit: '5mb' }));
 app.use(express.urlencoded({ extended: true }));
 app.use(morgan('dev'));
+app.use((req, _res, next) => {
+  if (process.env.VERCEL) {
+    const requestUrl = new URL(req.url, 'http://vercel.local');
+    const originalPath = requestUrl.searchParams.get('__vercel_path');
+    if (originalPath !== null) {
+      requestUrl.searchParams.delete('__vercel_path');
+      const restoredPath = originalPath.startsWith('/') ? originalPath : `/${originalPath}`;
+      req.url = `${restoredPath}${requestUrl.search}`;
+    }
+  }
+  next();
+});
 app.use(express.static('public'));
 
 app.use('/api', async (_req, _res, next) => {
@@ -66,8 +78,18 @@ const reportSchema = new mongoose.Schema({
   updatedAt: { type: Date, default: Date.now },
 }, { versionKey: false });
 
+const botConversationSchema = new mongoose.Schema({
+  chatId: { type: String, unique: true, required: true },
+  step: { type: String, default: '' },
+  fullName: { type: String, default: '' },
+  fileName: { type: String, default: '' },
+  pdfFileId: { type: mongoose.Schema.Types.ObjectId, default: null },
+  updatedAt: { type: Date, default: Date.now },
+}, { versionKey: false });
+
 const User = mongoose.model('User', userSchema);
 const Report = mongoose.model('Report', reportSchema);
+const BotConversation = mongoose.model('BotConversation', botConversationSchema);
 let bucket;
 
 async function ensureUsernameIndex() {
@@ -198,7 +220,23 @@ async function saveTelegramUser(msg, { fullName, phone }) {
 }
 
 function publicBaseUrl(req) {
+  if (process.env.VERCEL) {
+    const deploymentUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL
+      || process.env.PUBLIC_BASE_URL
+      || process.env.VERCEL_URL;
+    if (deploymentUrl) {
+      return (/^https?:\/\//i.test(deploymentUrl) ? deploymentUrl : `https://${deploymentUrl}`).replace(/\/$/, '');
+    }
+  }
   return (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
+}
+
+function vercelProductionUrl() {
+  const configuredUrl = process.env.VERCEL_PROJECT_PRODUCTION_URL
+    || process.env.PUBLIC_BASE_URL
+    || process.env.VERCEL_URL;
+  if (!configuredUrl) return '';
+  return /^https?:\/\//i.test(configuredUrl) ? configuredUrl.replace(/\/$/, '') : `https://${configuredUrl}`;
 }
 
 function normalizeReportId(value) {
@@ -415,6 +453,24 @@ async function start() {
     console.error('MongoDB ulanishi/database tanlash/GridFS yaratish xatosi:', error);
   }
 
+  if (process.env.VERCEL && process.env.VERCEL_ENV === 'production' && process.env.BOT_TOKEN) {
+    try {
+      const baseUrl = vercelProductionUrl();
+      if (!baseUrl || !baseUrl.startsWith('https://')) {
+        throw new Error('Vercel uchun HTTPS PUBLIC_BASE_URL yoki VERCEL_PROJECT_PRODUCTION_URL sozlang');
+      }
+      const webhookOptions = process.env.TELEGRAM_WEBHOOK_SECRET
+        ? { secret_token: process.env.TELEGRAM_WEBHOOK_SECRET }
+        : {};
+      await bot.setWebHook(`${baseUrl}/api/telegram-webhook`, webhookOptions);
+      console.log(`Telegram webhook sozlandi: ${baseUrl}/api/telegram-webhook`);
+    } catch (error) {
+      console.error('Telegram webhook sozlash xatosi:', error);
+    }
+  } else if (process.env.VERCEL && process.env.VERCEL_ENV !== 'production') {
+    console.log('Telegram webhook faqat Vercel Production muhitida sozlanadi');
+  }
+
   if (!process.env.VERCEL) {
     app.listen(port, async () => {
       console.log(`AgroKimyo serveri: http://localhost:${port}`);
@@ -426,6 +482,17 @@ async function start() {
 }
 
 const bot = new TelegramBot(process.env.BOT_TOKEN, { polling: !process.env.VERCEL });
+const pendingTelegramTasks = new Set();
+
+function trackTelegramTask(handler, eventName) {
+  return (...args) => {
+    const task = Promise.resolve().then(() => handler(...args));
+    pendingTelegramTasks.add(task);
+    task.catch(error => console.error(`Telegram ${eventName} handler xatosi:`, error))
+      .finally(() => pendingTelegramTasks.delete(task));
+    return task;
+  };
+}
 
 app.post('/api/telegram-webhook', async (req, res) => {
   if (process.env.TELEGRAM_WEBHOOK_SECRET) {
@@ -433,7 +500,8 @@ app.post('/api/telegram-webhook', async (req, res) => {
     if (suppliedSecret !== process.env.TELEGRAM_WEBHOOK_SECRET) return res.sendStatus(403);
   }
   try {
-    await bot.processUpdate(req.body);
+    bot.processUpdate(req.body);
+    await Promise.allSettled([...pendingTelegramTasks]);
     return res.sendStatus(200);
   } catch (error) {
     console.error('Telegram webhook xatosi:', error);
@@ -442,10 +510,70 @@ app.post('/api/telegram-webhook', async (req, res) => {
 });
 
 if (process.env.BOT_TOKEN) {
-  const conversations = new Map();
-
   async function ensureMongo() {
     await ensureDatabase();
+  }
+
+  async function getBotConversation(chatId) {
+    await ensureMongo();
+    return BotConversation.findOne({ chatId }).lean();
+  }
+
+  async function setBotConversation(chatId, state) {
+    await ensureMongo();
+    const previous = await BotConversation.findOne({ chatId }).lean();
+    let pdfFileId = state.pdfFileId || null;
+    let newlyStoredFileId = null;
+
+    if (state.pdfBuffer) {
+      newlyStoredFileId = await storePdf(Buffer.from(state.pdfBuffer));
+      pdfFileId = newlyStoredFileId;
+    }
+
+    const update = {
+      $set: { chatId, step: state.step || '', updatedAt: new Date() },
+      $unset: {},
+    };
+    if (state.fullName) update.$set.fullName = state.fullName;
+    else update.$unset.fullName = '';
+    if (state.fileName) update.$set.fileName = state.fileName;
+    else update.$unset.fileName = '';
+    if (pdfFileId) update.$set.pdfFileId = pdfFileId;
+    else update.$unset.pdfFileId = '';
+    if (!Object.keys(update.$unset).length) delete update.$unset;
+
+    try {
+      await BotConversation.findOneAndUpdate({ chatId }, update, {
+        upsert: true,
+        new: true,
+        setDefaultsOnInsert: true,
+      });
+    } catch (error) {
+      if (newlyStoredFileId) {
+        try { await bucket.delete(newlyStoredFileId); } catch (cleanupError) {
+          console.error('GridFS vaqtinchalik PDF tozalash xatosi:', cleanupError);
+        }
+      }
+      throw error;
+    }
+
+    if (previous?.pdfFileId && previous.pdfFileId.toString() !== pdfFileId?.toString()) {
+      try { await bucket.delete(new mongoose.Types.ObjectId(previous.pdfFileId.toString())); } catch (error) {
+        console.error('Eski vaqtinchalik GridFS PDF tozalash xatosi:', error);
+      }
+    }
+  }
+
+  async function deleteBotConversation(chatId) {
+    await ensureMongo();
+    const conversation = await BotConversation.findOneAndDelete({ chatId }).lean();
+    if (conversation?.pdfFileId && bucket) {
+      try {
+        await bucket.delete(new mongoose.Types.ObjectId(conversation.pdfFileId.toString()));
+      } catch (error) {
+        console.error('Vaqtinchalik GridFS PDF o‘chirish xatosi:', error);
+      }
+    }
   }
 
   async function reportTelegramError(context, chatId, error) {
@@ -457,62 +585,62 @@ if (process.env.BOT_TOKEN) {
     }
   }
 
-  bot.onText(/\/start/, async msg => {
+  bot.onText(/\/start/, trackTelegramTask(async msg => {
     const chatId = String(msg.chat.id);
     try {
       await ensureMongo();
       const user = await User.findOne({ chatId: String(msg.from?.id ?? msg.chat.id) }).lean();
       if (user) return await sendRegisteredMenu(chatId);
-      conversations.set(chatId, { step: 'name' });
+      await setBotConversation(chatId, { step: 'name' });
       await bot.sendMessage(chatId, 'AgroKimyo tizimiga xush kelibsiz! Ro‘yxatdan o‘tish uchun to‘liq ism-familyangizni yuboring.');
     } catch (error) {
       await reportTelegramError('/start', chatId, error);
     }
-  });
+  }, '/start'));
 
-  bot.onText(/\/register/, async msg => {
+  bot.onText(/\/register/, trackTelegramTask(async msg => {
     const chatId = String(msg.chat.id);
     try {
       await ensureMongo();
       const user = await User.findOne({ chatId: String(msg.from?.id ?? msg.chat.id) }).lean();
       if (user) return await sendRegisteredMenu(chatId);
-      conversations.set(chatId, { step: 'name' });
+      await setBotConversation(chatId, { step: 'name' });
       await bot.sendMessage(chatId, 'Ro‘yxatdan o‘tishni boshlaymiz. To‘liq ism-familyangizni yuboring.');
     } catch (error) {
       await reportTelegramError('/register', chatId, error);
     }
-  });
+  }, '/register'));
 
-  bot.onText(/\/help/, async msg => {
+  bot.onText(/\/help/, trackTelegramTask(async msg => {
     await bot.sendMessage(String(msg.chat.id), 'PDF yuklang, hujjat kodini yuboring yoki “Mening hujjatlarim” tugmasi orqali saqlangan PDF’larni oling.', {
       reply_markup: { inline_keyboard: [[{ text: '📄 Yangi PDF yuklash', callback_data: 'upload_new' }], [{ text: '📚 Mening hujjatlarim', callback_data: 'my_reports' }]] },
     });
-  });
+  }, '/help'));
 
-  bot.on('contact', async msg => {
+  bot.on('contact', trackTelegramTask(async msg => {
     const chatId = String(msg.chat.id);
     try {
-      const state = conversations.get(chatId);
+      const state = await getBotConversation(chatId);
       if (!state || state.step !== 'phone') return;
       await ensureMongo();
       await saveTelegramUser(msg, { fullName: state.fullName, phone: msg.contact.phone_number });
-      conversations.set(chatId, {});
+      await deleteBotConversation(chatId);
       await sendRegisteredMenu(chatId);
     } catch (error) {
       await reportTelegramError('telefon orqali ro‘yxatdan o‘tish', chatId, error);
     }
-  });
+  }, 'contact'));
 
-  bot.on('message', async msg => {
+  bot.on('message', trackTelegramTask(async msg => {
     const chatId = String(msg.chat.id);
     if (!msg.text || msg.text.startsWith('/')) return;
     try {
-      const state = conversations.get(chatId);
+      const state = await getBotConversation(chatId);
       if (!state) return;
       if (state.step === 'name') {
         state.fullName = msg.text.trim() || telegramFullName(msg.from);
         state.step = 'phone';
-        conversations.set(chatId, state);
+        await setBotConversation(chatId, state);
         await bot.sendMessage(chatId, 'Telefon raqamingizni kiriting, masalan: +998901234567.', {
           reply_markup: { keyboard: [[{ text: '📱 Telefon raqamni yuborish', request_contact: true }]], resize_keyboard: true, one_time_keyboard: true },
         });
@@ -521,11 +649,11 @@ if (process.env.BOT_TOKEN) {
       if (state.step === 'phone') {
         await ensureMongo();
         await saveTelegramUser(msg, { fullName: state.fullName, phone: msg.text });
-        conversations.set(chatId, {});
+        await deleteBotConversation(chatId);
         await sendRegisteredMenu(chatId);
         return;
       }
-      if (state.step === 'reportId' && state.pdfBuffer) {
+      if (state.step === 'reportId' && state.pdfFileId) {
         const reportId = normalizeReportId(msg.text);
         if (!/^[-A-Z0-9]{6,50}$/.test(reportId)) {
           await bot.sendMessage(chatId, 'Hujjat kodi noto‘g‘ri formatda. Masalan: SW26112026-4807-9979-9981');
@@ -535,13 +663,14 @@ if (process.env.BOT_TOKEN) {
         const user = await User.findOne({ chatId });
         if (!user) {
           await bot.sendMessage(chatId, 'Avval /start buyrug‘i bilan ro‘yxatdan o‘ting.');
-          conversations.delete(chatId);
+          await deleteBotConversation(chatId);
           return;
         }
         await bot.sendMessage(chatId, 'PDF qayta ishlanmoqda…');
-        const baseUrl = (process.env.PUBLIC_BASE_URL || `http://localhost:${port}`).replace(/\/$/, '');
+        const baseUrl = publicBaseUrl({ protocol: 'http', get: () => `localhost:${port}` });
         const reportUrl = `${baseUrl}/report/${encodeURIComponent(reportId)}`;
-        const qrPdf = await embedReportQr(state.pdfBuffer, reportUrl);
+        const originalPdf = await readPdf(state.pdfFileId);
+        const qrPdf = await embedReportQr(originalPdf, reportUrl);
         const fileId = await storePdf(Buffer.from(qrPdf));
         await Report.findOneAndUpdate({ reportId }, {
           reportId,
@@ -555,15 +684,15 @@ if (process.env.BOT_TOKEN) {
           updatedAt: new Date(),
         }, { upsert: true, new: true, setDefaultsOnInsert: true });
         await bot.sendDocument(chatId, Buffer.from(qrPdf), { caption: `Tayyor! Hujjat kodi: ${reportId}\nSahifa havolasi: ${reportUrl}` }, { filename: `${reportId}-QR.pdf`, contentType: 'application/pdf' });
-        conversations.delete(chatId);
+        await deleteBotConversation(chatId);
         await sendRegisteredMenu(chatId);
       }
     } catch (error) {
       await reportTelegramError('xabarni qayta ishlash', chatId, error);
     }
-  });
+  }, 'message'));
 
-  bot.on('document', async msg => {
+  bot.on('document', trackTelegramTask(async msg => {
     const chatId = String(msg.chat.id);
     await ensureMongo();
     const user = await User.findOne({ chatId });
@@ -585,9 +714,9 @@ if (process.env.BOT_TOKEN) {
         response.on('error', reject);
       }).on('error', reject);
     });
-    conversations.set(chatId, { step: 'reportId', pdfBuffer, fileName: msg.document.file_name });
+    await setBotConversation(chatId, { step: 'reportId', pdfBuffer, fileName: msg.document.file_name });
     await bot.sendMessage(chatId, 'PDF qabul qilindi. Hujjat/kod raqamini yuboring, masalan:\nSW26112026-4807-9979-9981');
-  });
+  }, 'document'));
 
   bot.on('polling_error', error => console.error('Telegram polling xatosi:', error.message));
   console.log('Telegram bot ishga tushirildi');
@@ -619,7 +748,7 @@ if (process.env.BOT_TOKEN) {
     await bot.sendMessage(chatId, `Mening hujjatlarim: ${reports.length} ta`, { reply_markup: { inline_keyboard: buttons } });
   }
 
-  bot.on('callback_query', async query => {
+  bot.on('callback_query', trackTelegramTask(async query => {
     const chatId = String(query.message.chat.id);
     await bot.answerCallbackQuery(query.id);
 
@@ -635,7 +764,7 @@ if (process.env.BOT_TOKEN) {
         await bot.sendMessage(chatId, 'Avval /start buyrug‘i bilan ro‘yxatdan o‘ting.');
         return;
       }
-      conversations.set(chatId, { step: 'waitingPdf' });
+      await setBotConversation(chatId, { step: 'waitingPdf' });
       await bot.sendMessage(chatId, 'Yangi PDF hujjatni yuboring. Keyin bot hujjat kodini so‘raydi.', {
         reply_markup: { inline_keyboard: [[{ text: '🏠 Asosiy menyu', callback_data: 'main_menu' }]] },
       });
@@ -726,7 +855,7 @@ if (process.env.BOT_TOKEN) {
         contentType: 'application/pdf',
       });
     }
-  });
+  }, 'callback_query'));
 }
 
 start();
