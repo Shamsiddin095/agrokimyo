@@ -611,10 +611,10 @@ if (process.env.BOT_TOKEN) {
   async function sendMyReports(chatId) {
     await ensureMongo();
     const reports = await Report.find({ telegramChatId: chatId }).sort({ createdAt: -1 }).lean();
-    const buttons = reports.map(report => [{
-      text: `📄 ${report.reportId}`,
-      callback_data: `report:${report.reportId}`,
-    }]);
+    const buttons = reports.flatMap(report => [[
+      { text: `📄 ${report.reportId}`, callback_data: `report:${report.reportId}` },
+      { text: '🗑 O‘chirish', callback_data: `del:${report.reportId}` },
+    ]]);
     buttons.push([{ text: '🏠 Asosiy menyu', callback_data: 'main_menu' }]);
     await bot.sendMessage(chatId, `Mening hujjatlarim: ${reports.length} ta`, { reply_markup: { inline_keyboard: buttons } });
   }
@@ -644,6 +644,66 @@ if (process.env.BOT_TOKEN) {
 
     if (query.data === 'my_reports') {
       await sendMyReports(chatId);
+      return;
+    }
+
+    if (query.data.startsWith('del:')) {
+      const reportId = normalizeReportId(query.data.slice('del:'.length));
+      if (!/^[-A-Z0-9]{6,50}$/.test(reportId)) {
+        await bot.sendMessage(chatId, 'Hujjat kodi noto‘g‘ri formatda.');
+        return;
+      }
+      await ensureMongo();
+      const report = await Report.findOne({ reportId, telegramChatId: chatId }).lean();
+      if (!report) {
+        await bot.sendMessage(chatId, 'Bu hujjat sizga biriktirilmagan yoki topilmadi.');
+        return;
+      }
+      await bot.sendMessage(chatId, `“${report.reportId}” hujjatini va uning PDF faylini o‘chirishni tasdiqlaysizmi?`, {
+        reply_markup: {
+          inline_keyboard: [[
+            { text: '✅ Ha, o‘chirish', callback_data: `yesdel:${report.reportId}` },
+            { text: 'Bekor qilish', callback_data: 'my_reports' },
+          ]],
+        },
+      });
+      return;
+    }
+
+    if (query.data.startsWith('yesdel:')) {
+      const reportId = normalizeReportId(query.data.slice('yesdel:'.length));
+      if (!/^[-A-Z0-9]{6,50}$/.test(reportId)) {
+        await bot.sendMessage(chatId, 'Hujjat kodi noto‘g‘ri formatda.');
+        return;
+      }
+      try {
+        await ensureMongo();
+        const report = await Report.findOneAndDelete({ reportId, telegramChatId: chatId }).lean();
+        if (!report) {
+          await bot.sendMessage(chatId, 'Bu hujjat sizga biriktirilmagan yoki allaqachon o‘chirilgan.');
+          return;
+        }
+
+        let pdfCleanupFailed = false;
+        if (report.pdfFileId && bucket) {
+          try {
+            await bucket.delete(new mongoose.Types.ObjectId(report.pdfFileId.toString()));
+          } catch (error) {
+            pdfCleanupFailed = true;
+            console.error(`GridFS PDF o‘chirish xatosi (${report.reportId}):`, error);
+          }
+        }
+
+        await bot.sendMessage(
+          chatId,
+          pdfCleanupFailed
+            ? `“${report.reportId}” hujjati ro‘yxatdan o‘chirildi, ammo PDF faylni tozalashda xatolik yuz berdi.`
+            : `“${report.reportId}” hujjati va PDF fayli o‘chirildi.`,
+        );
+        await sendMyReports(chatId);
+      } catch (error) {
+        await reportTelegramError('hujjatni o‘chirish', chatId, error);
+      }
       return;
     }
 
