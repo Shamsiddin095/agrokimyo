@@ -8,6 +8,7 @@ import TelegramBot from 'node-telegram-bot-api';
 import helmet from 'helmet';
 import cors from 'cors';
 import morgan from 'morgan';
+import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -17,6 +18,7 @@ const __dirname = path.dirname(__filename);
 const app = express();
 const port = process.env.PORT || 5001;
 const api = `/api/${process.env.API_VERSION || 'v1'}`;
+const databaseName = 'mydata';
 
 app.use(helmet({ crossOriginResourcePolicy: false, contentSecurityPolicy: false }));
 app.use(cors({ origin: true, credentials: true }));
@@ -44,7 +46,7 @@ const userSchema = new mongoose.Schema({
   chatId: { type: String, unique: true, required: true },
   fullName: { type: String, required: true },
   phone: { type: String, default: '' },
-  username: { type: String, default: '' },
+  username: { type: String },
   registeredAt: { type: Date, default: Date.now },
   updatedAt: { type: Date, default: Date.now },
 }, { versionKey: false });
@@ -67,6 +69,133 @@ const reportSchema = new mongoose.Schema({
 const User = mongoose.model('User', userSchema);
 const Report = mongoose.model('Report', reportSchema);
 let bucket;
+
+async function ensureUsernameIndex() {
+  const indexes = await User.collection.indexes();
+  const usernameIndexes = indexes.filter(index => index.key?.username === 1);
+  const correctIndex = usernameIndexes.find(index =>
+    index.unique === true
+    && index.partialFilterExpression?.username?.$type === 'string'
+    && index.partialFilterExpression?.username?.$gt === '',
+  );
+
+  if (!correctIndex) {
+    for (const index of usernameIndexes) {
+      try {
+        await User.collection.dropIndex(index.name);
+      } catch (error) {
+        if (error.code !== 27 && error.codeName !== 'IndexNotFound') throw error;
+      }
+    }
+
+    const migration = await User.collection.updateMany(
+      { username: { $in: ['', null] } },
+      { $unset: { username: '' } },
+    );
+    if (migration.modifiedCount) {
+      console.log(`MongoDB migration: ${migration.modifiedCount} bo‘sh username maydoni olib tashlandi`);
+    }
+
+    await User.collection.createIndex(
+      { username: 1 },
+      {
+        name: 'username_1',
+        unique: true,
+        partialFilterExpression: { username: { $type: 'string', $gt: '' } },
+      },
+    );
+    console.log('MongoDB: username uchun bo‘sh qiymatlarni chetlab o‘tuvchi unique indeks tayyor');
+    return;
+  }
+
+  const migration = await User.collection.updateMany(
+    { username: { $in: ['', null] } },
+    { $unset: { username: '' } },
+  );
+  if (migration.modifiedCount) {
+    console.log(`MongoDB migration: ${migration.modifiedCount} bo‘sh username maydoni olib tashlandi`);
+  }
+}
+
+function telegramFullName(from) {
+  return [from?.first_name, from?.last_name].filter(Boolean).join(' ').trim() || 'Telegram foydalanuvchisi';
+}
+
+async function saveTelegramUser(msg, { fullName, phone }) {
+  const telegramId = msg.from?.id ?? msg.chat?.id;
+  if (telegramId === undefined || telegramId === null) {
+    throw new Error('Telegram xabarida foydalanuvchi ID topilmadi');
+  }
+
+  const chatId = String(telegramId);
+  const username = typeof msg.from?.username === 'string' ? msg.from.username.trim().replace(/^@/, '') : '';
+  const update = {
+    $set: {
+      chatId,
+      fullName: String(fullName || telegramFullName(msg.from)).trim(),
+      phone: String(phone || '').trim(),
+      updatedAt: new Date(),
+    },
+    $setOnInsert: { registeredAt: new Date() },
+  };
+  if (username) update.$set.username = username;
+  else update.$unset = { username: '' };
+
+  try {
+    return await User.findOneAndUpdate({ chatId }, update, {
+      upsert: true,
+      new: true,
+      setDefaultsOnInsert: true,
+      runValidators: true,
+    });
+  } catch (error) {
+    if (error.code !== 11000) throw error;
+
+    // A concurrent upsert for this Telegram ID may have inserted first.
+    let retryError;
+    try {
+      const existing = await User.findOneAndUpdate({ chatId }, update, {
+        new: true,
+        runValidators: true,
+      });
+      if (existing) return existing;
+    } catch (updateError) {
+      retryError = updateError;
+      if (updateError.code !== 11000) throw updateError;
+    }
+
+    // A different account may already own this username. Keep registration,
+    // but do not save a duplicate username.
+    const usernameConflict = [error, retryError].some(candidate => candidate && (
+      candidate.keyPattern?.username || candidate.message?.includes('username_1')
+    ));
+    if (username && usernameConflict) {
+      const { username: _username, ...userFields } = update.$set;
+      const withoutUsername = {
+        $set: userFields,
+        $setOnInsert: update.$setOnInsert,
+        $unset: { username: '' },
+      };
+      try {
+        return await User.findOneAndUpdate({ chatId }, withoutUsername, {
+          upsert: true,
+          new: true,
+          setDefaultsOnInsert: true,
+          runValidators: true,
+        });
+      } catch (fallbackError) {
+        if (fallbackError.code !== 11000) throw fallbackError;
+        const existing = await User.findOneAndUpdate({ chatId }, withoutUsername, {
+          new: true,
+          runValidators: true,
+        });
+        if (existing) return existing;
+        throw fallbackError;
+      }
+    }
+    throw retryError || error;
+  }
+}
 
 function publicBaseUrl(req) {
   return (process.env.PUBLIC_BASE_URL || `${req.protocol}://${req.get('host')}`).replace(/\/$/, '');
@@ -249,10 +378,29 @@ let databasePromise;
 async function ensureDatabase() {
   if (mongoose.connection.readyState === 1 && bucket) return;
   if (!databasePromise) {
-    databasePromise = mongoose.connect(process.env.MONGO_URI, { dbName: 'mydata' }).then(() => {
-      bucket = new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName: 'reports' });
-      console.log('MongoDB: mydata bazasiga ulandi');
-    }).catch(error => {
+    databasePromise = (async () => {
+      if (!process.env.MONGO_URI) {
+        throw new Error('MONGO_URI .env sozlamasida ko‘rsatilmagan');
+      }
+
+      if (mongoose.connection.readyState !== 1) {
+        await mongoose.connect(process.env.MONGO_URI, { dbName: databaseName });
+      }
+
+      const client = mongoose.connection.getClient();
+      if (!client) {
+        throw new Error('MongoDB ulanishi bajarildi, ammo faol MongoClient topilmadi');
+      }
+
+      const database = client.db(databaseName);
+      if (!database || typeof database.collection !== 'function') {
+        throw new Error(`MongoDB client.db('${databaseName}') haqiqiy database obyektini qaytarmadi`);
+      }
+
+      await ensureUsernameIndex();
+      bucket = new mongoose.mongo.GridFSBucket(database, { bucketName: 'reports' });
+      console.log(`MongoDB: ${databaseName} bazasiga ulandi, GridFSBucket tayyor`);
+    })().catch(error => {
       databasePromise = undefined;
       throw error;
     });
@@ -264,7 +412,7 @@ async function start() {
   try {
     await ensureDatabase();
   } catch (error) {
-    console.error('MongoDB ulanish xatosi:', error.message);
+    console.error('MongoDB ulanishi/database tanlash/GridFS yaratish xatosi:', error);
   }
 
   if (!process.env.VERCEL) {
@@ -297,28 +445,42 @@ if (process.env.BOT_TOKEN) {
   const conversations = new Map();
 
   async function ensureMongo() {
-    if (mongoose.connection.readyState !== 1) {
-      await mongoose.connect(process.env.MONGO_URI, { dbName: 'mydata' });
-      if (!bucket) bucket = new mongoose.mongo.GridFSBucket(mongoose.connection.db, { bucketName: 'reports' });
+    await ensureDatabase();
+  }
+
+  async function reportTelegramError(context, chatId, error) {
+    console.error(`Telegram ${context} xatosi:`, error);
+    try {
+      await bot.sendMessage(chatId, 'So‘rovni bajarishda xatolik yuz berdi. Iltimos, qayta urinib ko‘ring.');
+    } catch (sendError) {
+      console.error('Telegram xato xabarini yuborish xatosi:', sendError);
     }
   }
 
   bot.onText(/\/start/, async msg => {
     const chatId = String(msg.chat.id);
-    await ensureMongo();
-    const user = await User.findOne({ chatId }).lean();
-    if (user) return sendRegisteredMenu(chatId);
-    conversations.set(chatId, { step: 'name' });
-    await bot.sendMessage(chatId, 'AgroKimyo tizimiga xush kelibsiz! Ro‘yxatdan o‘tish uchun to‘liq ism-familyangizni yuboring.');
+    try {
+      await ensureMongo();
+      const user = await User.findOne({ chatId: String(msg.from?.id ?? msg.chat.id) }).lean();
+      if (user) return await sendRegisteredMenu(chatId);
+      conversations.set(chatId, { step: 'name' });
+      await bot.sendMessage(chatId, 'AgroKimyo tizimiga xush kelibsiz! Ro‘yxatdan o‘tish uchun to‘liq ism-familyangizni yuboring.');
+    } catch (error) {
+      await reportTelegramError('/start', chatId, error);
+    }
   });
 
   bot.onText(/\/register/, async msg => {
     const chatId = String(msg.chat.id);
-    await ensureMongo();
-    const user = await User.findOne({ chatId }).lean();
-    if (user) return sendRegisteredMenu(chatId);
-    conversations.set(chatId, { step: 'name' });
-    await bot.sendMessage(chatId, 'Ro‘yxatdan o‘tishni boshlaymiz. To‘liq ism-familyangizni yuboring.');
+    try {
+      await ensureMongo();
+      const user = await User.findOne({ chatId: String(msg.from?.id ?? msg.chat.id) }).lean();
+      if (user) return await sendRegisteredMenu(chatId);
+      conversations.set(chatId, { step: 'name' });
+      await bot.sendMessage(chatId, 'Ro‘yxatdan o‘tishni boshlaymiz. To‘liq ism-familyangizni yuboring.');
+    } catch (error) {
+      await reportTelegramError('/register', chatId, error);
+    }
   });
 
   bot.onText(/\/help/, async msg => {
@@ -329,71 +491,75 @@ if (process.env.BOT_TOKEN) {
 
   bot.on('contact', async msg => {
     const chatId = String(msg.chat.id);
-    const state = conversations.get(chatId);
-    if (!state || state.step !== 'phone') return;
-    await ensureMongo();
-    await User.findOneAndUpdate({ chatId }, {
-      chatId, fullName: state.fullName, phone: msg.contact.phone_number, username: msg.from.username || '', updatedAt: new Date(),
-    }, { upsert: true, new: true, setDefaultsOnInsert: true });
-    conversations.set(chatId, {});
-    await sendRegisteredMenu(chatId);
+    try {
+      const state = conversations.get(chatId);
+      if (!state || state.step !== 'phone') return;
+      await ensureMongo();
+      await saveTelegramUser(msg, { fullName: state.fullName, phone: msg.contact.phone_number });
+      conversations.set(chatId, {});
+      await sendRegisteredMenu(chatId);
+    } catch (error) {
+      await reportTelegramError('telefon orqali ro‘yxatdan o‘tish', chatId, error);
+    }
   });
 
   bot.on('message', async msg => {
     const chatId = String(msg.chat.id);
     if (!msg.text || msg.text.startsWith('/')) return;
-    const state = conversations.get(chatId);
-    if (!state) return;
-    if (state.step === 'name') {
-      state.fullName = msg.text.trim();
-      state.step = 'phone';
-      conversations.set(chatId, state);
-      await bot.sendMessage(chatId, 'Telefon raqamingizni kiriting, masalan: +998901234567.', {
-        reply_markup: { keyboard: [[{ text: '📱 Telefon raqamni yuborish', request_contact: true }]], resize_keyboard: true, one_time_keyboard: true },
-      });
-      return;
-    }
-    if (state.step === 'phone') {
-      await ensureMongo();
-      await User.findOneAndUpdate({ chatId }, {
-        chatId, fullName: state.fullName, phone: msg.text.trim(), username: msg.from.username || '', updatedAt: new Date(),
-      }, { upsert: true, new: true, setDefaultsOnInsert: true });
-      conversations.set(chatId, {});
-      await sendRegisteredMenu(chatId);
-      return;
-    }
-    if (state.step === 'reportId' && state.pdfBuffer) {
-      const reportId = normalizeReportId(msg.text);
-      if (!/^[-A-Z0-9]{6,50}$/.test(reportId)) {
-        await bot.sendMessage(chatId, 'Hujjat kodi noto‘g‘ri formatda. Masalan: SW26112026-4807-9979-9981');
+    try {
+      const state = conversations.get(chatId);
+      if (!state) return;
+      if (state.step === 'name') {
+        state.fullName = msg.text.trim() || telegramFullName(msg.from);
+        state.step = 'phone';
+        conversations.set(chatId, state);
+        await bot.sendMessage(chatId, 'Telefon raqamingizni kiriting, masalan: +998901234567.', {
+          reply_markup: { keyboard: [[{ text: '📱 Telefon raqamni yuborish', request_contact: true }]], resize_keyboard: true, one_time_keyboard: true },
+        });
         return;
       }
-      await ensureMongo();
-      const user = await User.findOne({ chatId });
-      if (!user) {
-        await bot.sendMessage(chatId, 'Avval /start buyrug‘i bilan ro‘yxatdan o‘ting.');
+      if (state.step === 'phone') {
+        await ensureMongo();
+        await saveTelegramUser(msg, { fullName: state.fullName, phone: msg.text });
+        conversations.set(chatId, {});
+        await sendRegisteredMenu(chatId);
+        return;
+      }
+      if (state.step === 'reportId' && state.pdfBuffer) {
+        const reportId = normalizeReportId(msg.text);
+        if (!/^[-A-Z0-9]{6,50}$/.test(reportId)) {
+          await bot.sendMessage(chatId, 'Hujjat kodi noto‘g‘ri formatda. Masalan: SW26112026-4807-9979-9981');
+          return;
+        }
+        await ensureMongo();
+        const user = await User.findOne({ chatId });
+        if (!user) {
+          await bot.sendMessage(chatId, 'Avval /start buyrug‘i bilan ro‘yxatdan o‘ting.');
+          conversations.delete(chatId);
+          return;
+        }
+        await bot.sendMessage(chatId, 'PDF qayta ishlanmoqda…');
+        const baseUrl = (process.env.PUBLIC_BASE_URL || `http://localhost:${port}`).replace(/\/$/, '');
+        const reportUrl = `${baseUrl}/report/${encodeURIComponent(reportId)}`;
+        const qrPdf = await embedReportQr(state.pdfBuffer, reportUrl);
+        const fileId = await storePdf(Buffer.from(qrPdf));
+        await Report.findOneAndUpdate({ reportId }, {
+          reportId,
+          customerName: user.fullName,
+          analysisType: 'Tahlil natijasi',
+          status: 'tayyor',
+          resultDate: new Date(),
+          pdfFileId: fileId,
+          originalName: state.fileName || `${reportId}.pdf`,
+          telegramChatId: chatId,
+          updatedAt: new Date(),
+        }, { upsert: true, new: true, setDefaultsOnInsert: true });
+        await bot.sendDocument(chatId, Buffer.from(qrPdf), { caption: `Tayyor! Hujjat kodi: ${reportId}\nSahifa havolasi: ${reportUrl}` }, { filename: `${reportId}-QR.pdf`, contentType: 'application/pdf' });
         conversations.delete(chatId);
-        return;
+        await sendRegisteredMenu(chatId);
       }
-      await bot.sendMessage(chatId, 'PDF qayta ishlanmoqda…');
-      const baseUrl = (process.env.PUBLIC_BASE_URL || `http://localhost:${port}`).replace(/\/$/, '');
-      const reportUrl = `${baseUrl}/report/${encodeURIComponent(reportId)}`;
-      const qrPdf = await embedReportQr(state.pdfBuffer, reportUrl);
-      const fileId = await storePdf(Buffer.from(qrPdf));
-      await Report.findOneAndUpdate({ reportId }, {
-        reportId,
-        customerName: user.fullName,
-        analysisType: 'Tahlil natijasi',
-        status: 'tayyor',
-        resultDate: new Date(),
-        pdfFileId: fileId,
-        originalName: state.fileName || `${reportId}.pdf`,
-        telegramChatId: chatId,
-        updatedAt: new Date(),
-      }, { upsert: true, new: true, setDefaultsOnInsert: true });
-      await bot.sendDocument(chatId, Buffer.from(qrPdf), { caption: `Tayyor! Hujjat kodi: ${reportId}\nSahifa havolasi: ${reportUrl}` }, { filename: `${reportId}-QR.pdf`, contentType: 'application/pdf' });
-      conversations.delete(chatId);
-      await sendRegisteredMenu(chatId);
+    } catch (error) {
+      await reportTelegramError('xabarni qayta ishlash', chatId, error);
     }
   });
 
@@ -444,6 +610,11 @@ if (process.env.BOT_TOKEN) {
 
   async function sendMyReports(chatId) {
     await ensureMongo();
+    const reports = await Report.find({ telegramChatId: chatId }).sort({ createdAt: -1 }).lean();
+    const buttons = reports.map(report => [{
+      text: `📄 ${report.reportId}`,
+      callback_data: `report:${report.reportId}`,
+    }]);
     buttons.push([{ text: '🏠 Asosiy menyu', callback_data: 'main_menu' }]);
     await bot.sendMessage(chatId, `Mening hujjatlarim: ${reports.length} ta`, { reply_markup: { inline_keyboard: buttons } });
   }
